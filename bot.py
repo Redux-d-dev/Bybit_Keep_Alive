@@ -9,7 +9,7 @@ import qrcode
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass
-from playwright.async_api import async_playwright 
+from patchright.async_api import async_playwright   # Patchright = Playwright with the automation leaks patched out
 from aiogram import Bot, Dispatcher, Router
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile
 from dotenv import load_dotenv
@@ -613,38 +613,47 @@ async def keepalive_loop(page, context):
 
 
 # ── BROWSER MANAGER (owns Playwright lifecycle + 12h internal recycle + remote close/open) ───
-async def launch_browser_stack():
-    """Launches a fresh Playwright + browser + context + page, stores refs."""
+# Headless is the default. BROWSER_HEADLESS=false (in .env) opens a visible window, for diagnosing only.
+HEADLESS = os.getenv("BROWSER_HEADLESS", "true").strip().lower() not in ("0", "false", "no", "off")
+_IS_WINDOWS = os.name == "nt"
 
-    
+
+async def launch_browser_stack():
+    """Launches a fresh Patchright + Chrome + context + page, stores refs.
+
+    Anti-detection notes (measured on the real Chrome; do not "improve" these blindly):
+      * Patchright already hides navigator.webdriver and the CDP leaks, so NO init scripts and no
+        --disable-blink-features=AutomationControlled: faking plugins/languages/window.chrome made the browser LESS natural.
+      * Headless Chrome announces itself as "HeadlessChrome" in the user agent. We read this Chrome's real UA and change only
+        that word, so the version, OS and client hints stay consistent (a hard-coded UA from another version is a tell).
+      * Headless reports a 800x600 screen: --screen-info + --window-size give a normal screen and a window whose outer size
+        is larger than its inner size, like a real one. (--user-agent as a flag is NOT used: it blanks the client hints.)
+      * No viewport emulation and no permission grants: nothing a real browser would not do.
+    """
     playwright = await async_playwright().start()
-    browser = await playwright.chromium.launch(
-        headless=False,
-        channel="chrome",
-        args=[
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-blink-features=AutomationControlled",
-        ]
-    )
+
+    args: list[str] = []
+    if not _IS_WINDOWS:                      # Linux VPS: often root and a small /dev/shm
+        args += ["--no-sandbox", "--disable-dev-shm-usage"]
+    if HEADLESS:
+        args += ["--window-size=1366,850", "--screen-info={1920x1080}"]
+    browser = await playwright.chromium.launch(headless=HEADLESS, channel="chrome", args=args)
+
+    user_agent = None
+    probe = await browser.new_context()
+    try:
+        native = await (await probe.new_page()).evaluate("navigator.userAgent")
+    finally:
+        await probe.close()
+    if "HeadlessChrome" in native:
+        user_agent = native.replace("HeadlessChrome", "Chrome")
 
     context = await browser.new_context(
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
+        user_agent=user_agent,
         locale="en-NG",
         timezone_id="Africa/Lagos",
-        permissions=["notifications"],
+        no_viewport=True,
     )
-
-    await context.add_init_script("""
-        Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-        Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3]});
-        Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
-        window.chrome = { runtime: {} };
-    """)
 
     page = await context.new_page()
 
@@ -655,7 +664,7 @@ async def launch_browser_stack():
 
     State.browser_opened = True
     Events.browser_launched.set()
-    log("[+] Browser stack launched.")
+    log(f"[+] Browser stack launched (patchright, {'headless' if HEADLESS else 'visible window'}).")
     return playwright, browser, context, page
 
 

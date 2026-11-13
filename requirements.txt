@@ -16,7 +16,7 @@ idna
 magic-filter
 motor
 multidict
-playwright
+patchright
 propcache
 pycparser
 pydantic
