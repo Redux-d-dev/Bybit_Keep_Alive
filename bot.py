@@ -8,18 +8,36 @@ import aiohttp
 import qrcode
 from pathlib import Path
 from datetime import datetime
+from dataclasses import dataclass
 from playwright.async_api import async_playwright 
 from aiogram import Bot, Dispatcher, Router
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile
 from dotenv import load_dotenv
+from session_store import SessionStore, SessionStoreConfigError
+from bybit_qr import QRLogin, QRError, QR_POLL_MIN, QR_POLL_MAX, QR_EXPIRED_CODES
+from bybit_link import link
 
 
 load_dotenv()
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
-IS_ON_VPS     = True    # Running on GCP VPS (africa-south1)
+# ── HOST PROFILE ──────────────────────────────────────────────────────────────
+# Everything host-specific (VPS vs local Windows) is passed in by the launcher:
+#   run_vps.py   -> VPS profile   (systemd restart marker, startup phone call)
+#   run_local.py -> local profile (Windows startup manager, no restart marker)
+@dataclass(frozen=True)
+class HostProfile:
+    name: str                          # "vps" | "local"
+    label: str = ""                    # human wording used in messages
+    restart_marker: Path | None = None # scheduled-restart marker file (VPS/systemd only)
+    startup_call: bool = True          # phone call on a genuine process start
+    auto_update: bool = False          # follow GitHub and redeploy itself (local host only; the VPS has GitHub Actions)
 
-COOKIES_FILE  = "bybit_session.json"
+HOST = HostProfile(name="local", label="local machine", startup_call=False)  # replaced by main(host)
+
+# The Bybit session lives in memory and (encrypted) in MongoDB — see session_store.py
+store = SessionStore()
+
 BOT_STATE_FILE = "bybit_bot_state.json"   # persists user intent (running/browser_enabled) across restarts
 BYBIT_P2P_URL = "https://www.bybit.com/en/p2p/merchant-admin/backlog"
 FALLBACK_URL  = "https://www.bybit.com/en/p2p/buy/BTC/NGN"
@@ -39,32 +57,11 @@ CHAT_ID       = int(os.getenv("TELEGRAM_CHAT_ID"))
 # it restarts the bot. On boot, the bot checks for this file to tell the
 # difference between a genuine startup (crash/reboot/manual) and a routine
 # scheduled restart — only the former sends a phone call.
-SCHEDULED_RESTART_MARKER = "/tmp/bybit_scheduled_restart"
+# (the marker path itself now comes from the launcher: HostProfile.restart_marker in run_vps.py)
 
 # ── QR LOGIN ──────────────────────────────────────────────────────────────────
-QR_GENERATE_URL  = "https://www.bybit.com/x-api/v3/public/qrcode/generate"
-QR_STATUS_URL    = "https://www.bybit.com/x-api/v3/public/qrcode/status"
-QR_REFRESH_SECS  = 5 * 60          # regenerate + resend QR every 5 minutes
-QR_POLL_MIN      = 5               # random poll interval min (seconds)
-QR_POLL_MAX      = 10              # random poll interval max (seconds)
-QR_HEADERS = {
-    "accept": "application/json",
-    "accept-language": "en-US,en;q=0.9,en-NG;q=0.8",
-    "content-type": "application/json;charset=UTF-8",
-    "dnt": "1",
-    "guid": "adf175f4-dd04-cd06-c0bf-b96824d7e3a7",
-    "lang": "en",
-    "platform": "pc",
-    "referer": "https://www.bybit.com/en/login?redirect_url=https%3A%2F%2Fwww.bybit.com%2Fen%2F&isHomepage=1",
-    "sec-fetch-dest": "empty",
-    "sec-fetch-mode": "cors",
-    "sec-fetch-site": "same-origin",
-    "user-agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/153.0.0.0 Safari/537.36 Edg/153.0.0.0"
-    ),
-}
+QR_LIFETIME_S    = 5 * 60   # lifetime of one QR code
+QR_MAX_ATTEMPTS  = 3        # QR codes sent per login run; after the last one expires the bot pauses and calls
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── ALERT GATEWAY (phone call trigger) ──────────────────────────────────────
@@ -142,7 +139,8 @@ class State:
     # launch_browser_stack / close_browser_stack. Drives the keyboard label
     # and guards double-open / double-close taps.
     browser_opened: bool = False
-
+    # Set when a top-level task exhausted its restarts; the auto-updater reads it to roll back a bad deploy
+    task_failed: bool = False
 # Live references to the current browser stack — read by pause/resume handlers
 # so they can attach a new session_task to the same page/context without
 # needing a full browser relaunch.
@@ -161,6 +159,8 @@ class Events:
     # Cleared by close_browser_stack() so the next Open starts fresh.
     # Awaited by the Open handler to confirm before replying.
     browser_launched: asyncio.Event = asyncio.Event()
+    # Set when the Aggregator reports Bybit refused the session: keepalive_loop checks the login right away.
+    recheck: asyncio.Event = asyncio.Event()
 # ─────────────────────────────────────────────────────────────────────────────
 
 bot    = Bot(token=BOT_TOKEN)
@@ -257,6 +257,19 @@ async def send_telegram_raw(msg: str):
         log(f"[Telegram ERROR] {e}")
 
 
+# ── AGGREGATOR LINK (outbound WebSocket, see bybit_link.py; off unless LINK_URL is set) ──
+# Every place that changes the Bybit login state calls link.set_logged_in(True/False) so the Aggregator (Render) knows
+# whether it may send requests. Events.recheck lets the Aggregator wake keepalive_loop early when Bybit rejected the
+# session. Keep these calls in step with any change to the login/recycle flow.
+async def _on_link_rejected():
+    log("[!] Aggregator reports Bybit rejected the session - checking the login now.")
+    await notify("⚠️ The Aggregator says Bybit rejected the session. Checking the login now.")
+    Events.recheck.set()
+
+
+link.configure(get_context=lambda: browser_ref.get("context"), log=log, on_rejected=_on_link_rejected)
+
+
 # ── RUN SAFE ──────────────────────────────────────────────────────────────────
 async def run_safe(name: str, coro_func, *args, max_retries: int = RUN_SAFE_MAX_RETRIES):
     """
@@ -286,6 +299,7 @@ async def run_safe(name: str, coro_func, *args, max_retries: int = RUN_SAFE_MAX_
                 severity="critical",
             )
             if attempt >= max_retries:
+                State.task_failed = True
                 log(f"[!] {name} failed {max_retries} times — giving up. Manual intervention needed.")
                 await notify(f"🔴 {name} has failed {max_retries} times and will NOT restart automatically.")
                 await alert_client.trigger_call(
@@ -300,21 +314,24 @@ async def run_safe(name: str, coro_func, *args, max_retries: int = RUN_SAFE_MAX_
 
 # ── SESSION ───────────────────────────────────────────────────────────────────
 async def save_cookies(context):
+    """Memory first, then encrypted into MongoDB. A DB failure never loses the live session."""
     cookies = await context.cookies()
-    with open(COOKIES_FILE, "w") as f:
-        json.dump(cookies, f, indent=4)
-    log("[+] Session cookies saved.")
+    db_ok, err = await store.save(cookies)
+    if db_ok:
+        log("[+] Session cookies saved (memory + encrypted DB).")
+    else:
+        log(f"[!] Session kept in memory but DB save FAILED: {err}")
+        await notify(f"⚠️ Session updated in memory but saving to MongoDB failed:\n{err}")
     State.expiry_alerted = False
 
 
 async def load_cookies(context):
-    if Path(COOKIES_FILE).exists():
-        with open(COOKIES_FILE, "r") as f:
-            cookies = json.load(f)
-        await context.add_cookies(cookies)
-        log("[+] Session cookies loaded.")
+    """Inject the in-memory session (loaded from MongoDB at startup) into the browser."""
+    if store.cookies:
+        await context.add_cookies(store.cookies)
+        log("[+] Session cookies loaded (from memory).")
         return True
-    log("[!] No session file found.")
+    log("[!] No session available in memory.")
     return False
 
 
@@ -332,15 +349,20 @@ async def is_logged_in(page) -> bool:
 # ── QR LOGIN ─────────────────────────────────────────────────────────────────
 async def qr_login(context) -> bool:
     """
-    Generates a Bybit QR code, sends it to Telegram, polls for scan.
-    Refreshes the QR every 5 minutes automatically if not yet scanned.
-    On confirmed scan (code=200), injects auth cookies into Playwright context.
-    Returns True on success, False if browser_enabled was cleared mid-wait.
+    Bybit QR re-login (flow ported from the working Order Aggregator).
+    Sends up to QR_MAX_ATTEMPTS QR codes to Telegram, each valid QR_LIFETIME_S seconds; an expired or
+    superseded QR photo is deleted from the chat. On a confirmed scan the cookies Bybit handed out are
+    injected into the Playwright context and the login is verified on the P2P page before saving.
+    Returns True on success. Returns False if the browser was closed mid-wait, or if no QR was scanned
+    (then browser_enabled is cleared: the browser closes, Keep-Alive pauses, and you get a phone call;
+    tap Open Browser to try again).
     """
+    link.set_logged_in(False)
     log("[QR] Starting QR login flow...")
     await notify(
         "🔐 Bybit session expired.\n"
-        "Generating QR code — scan with your Bybit app to log back in."
+        f"Scan the QR below with your Bybit app to log back in (up to {QR_MAX_ATTEMPTS} codes, "
+        f"{QR_LIFETIME_S // 60} min each)."
     )
     await alert_client.trigger_call(
         source="bybit-keepalive",
@@ -349,17 +371,7 @@ async def qr_login(context) -> bool:
         severity="critical",
     )
 
-    async def _generate_and_send(session: aiohttp.ClientSession, prev_message_id: int | None = None) -> tuple[str, int | None]:
-        """Generate a fresh QR, send to Telegram, return (uuid, message_id)."""
-        async with session.get(QR_GENERATE_URL, headers=QR_HEADERS) as resp:
-            data = await resp.json()
-            if data.get("ret_code") != 0:
-                raise RuntimeError(f"QR generate failed: {data}")
-        result       = data["result"]
-        uuid         = result["uuid"]
-        code_content = result["codeContent"]
-
-        # Build QR image in memory
+    async def _send_qr(code_content: str, attempt: int) -> int | None:
         qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_H, box_size=10, border=4)
         qr.add_data(code_content)
         qr.make(fit=True)
@@ -367,109 +379,104 @@ async def qr_login(context) -> bool:
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         buf.seek(0)
-
-        # Mark previous QR as expired before sending new one
-        if prev_message_id:
-            try:
-                await bot.edit_message_caption(
-                    chat_id=CHAT_ID,
-                    message_id=prev_message_id,
-                    caption="⌛ QR Expired — do not scan this. A fresh one is on its way...",
-                )
-            except Exception as e:
-                log(f"[QR] Could not mark previous QR as expired: {e}")
-
-        # Send to Telegram as photo
-        message_id = None
         try:
             sent = await bot.send_photo(
                 chat_id=CHAT_ID,
                 photo=BufferedInputFile(buf.read(), filename="bybit_qr.png"),
-                caption="📱 Scan this QR with your Bybit app to restore the session.\nExpires in 5 minutes — a new one will be sent automatically.",
+                caption=(f"📱 Scan this QR with your Bybit app to restore the session.\n"
+                         f"QR {attempt}/{QR_MAX_ATTEMPTS} · expires in {QR_LIFETIME_S // 60} minutes."),
                 reply_markup=get_keyboard(),
             )
-            message_id = sent.message_id
-            log("[QR] QR code sent to Telegram.")
+            log(f"[QR] QR {attempt}/{QR_MAX_ATTEMPTS} sent to Telegram.")
+            return sent.message_id
         except Exception as e:
             log(f"[QR] Failed to send QR to Telegram: {e}")
+            return None
 
-        return uuid, message_id
+    async def _delete(message_id: int | None):
+        if not message_id:
+            return
+        try:
+            await bot.delete_message(chat_id=CHAT_ID, message_id=message_id)
+        except Exception as e:
+            log(f"[QR] Could not delete QR message: {e}")
 
-    async with aiohttp.ClientSession() as session:
-        uuid, message_id = await _generate_and_send(session)
-        elapsed          = 0
-        last_code        = None
-
-        while True:
-            # Check if browser was closed mid-wait
-            if not Events.browser_enabled.is_set():
-                log("[QR] Browser close requested during QR login — aborting.")
-                return False
-
-            # Refresh QR every 5 minutes
-            if elapsed >= QR_REFRESH_SECS:
-                log("[QR] QR expired — regenerating and resending...")
-                uuid, message_id = await _generate_and_send(session, prev_message_id=message_id)
-                elapsed = 0
-
-            # Poll status
-            poll_interval = random.randint(QR_POLL_MIN, QR_POLL_MAX)
-            await asyncio.sleep(poll_interval)
-            elapsed += poll_interval
-
-            async with session.get(f"{QR_STATUS_URL}?uuid={uuid}", headers=QR_HEADERS) as resp:
-                data   = await resp.json()
-                result = data.get("result", {})
-                code   = result.get("code")
-
+    async def _attempt(qr: QRLogin, attempt: int):
+        """One QR. Returns ("ok", cookies) | ("expired", None) | ("aborted", None)."""
+        uuid, code_content = await qr.generate()
+        message_id = await _send_qr(code_content, attempt)
+        try:
+            elapsed, last_code = 0, None
+            while elapsed < QR_LIFETIME_S:
+                if not Events.browser_enabled.is_set():
+                    log("[QR] Browser close requested during QR login — aborting.")
+                    return "aborted", None
+                interval = random.randint(QR_POLL_MIN, QR_POLL_MAX)
+                await asyncio.sleep(interval)
+                elapsed += interval
+                try:
+                    code, result, token_header = await qr.status(uuid)
+                except (aiohttp.ClientError, asyncio.TimeoutError, QRError) as e:
+                    log(f"[QR] Poll error: {e}")
+                    continue
                 if code != last_code:
                     log(f"[QR] Status: {last_code} → {code}")
                     last_code = code
-
                 if code == "200":
-                    log("[QR] ✅ Scan confirmed! Injecting cookies...")
+                    return "ok", qr.build_cookies(result, token_header)
+                if code in QR_EXPIRED_CODES:
+                    log("[QR] Bybit reports this QR as expired/invalid.")
+                    return "expired", None
+            return "expired", None
+        finally:
+            await _delete(message_id)        # a used/expired QR never stays in the chat
 
-                    # Mark QR as used
-                    if message_id:
-                        try:
-                            await bot.edit_message_caption(
-                                chat_id=CHAT_ID,
-                                message_id=message_id,
-                                caption="✅ QR scanned successfully — session restored.",
-                            )
-                        except Exception:
-                            pass
+    qr_run = QRLogin()
+    await qr_run.open()
+    try:
+        cookies = None
+        for attempt in range(1, QR_MAX_ATTEMPTS + 1):
+            outcome, cookies = await _attempt(qr_run, attempt)
+            if outcome == "aborted":
+                return False
+            if outcome == "ok":
+                break
+            log(f"[QR] QR {attempt}/{QR_MAX_ATTEMPTS} expired without a scan.")
+            if attempt < QR_MAX_ATTEMPTS:
+                await notify(f"⌛ QR expired. A fresh one is on its way ({attempt + 1}/{QR_MAX_ATTEMPTS}).")
+        else:
+            log(f"[QR] None of the {QR_MAX_ATTEMPTS} QR codes was scanned — pausing.")
+            await notify(
+                f"⌛ None of the {QR_MAX_ATTEMPTS} QR codes was scanned.\n"
+                "Browser closed and Keep-Alive paused — you appear OFFLINE. Tap 🟢 Open Browser to try again."
+            )
+            await alert_client.trigger_call(
+                source="bybit-keepalive",
+                error_signature="session_auth_timeout",
+                message="Bybit QR re-login not scanned. Keep-Alive paused and browser closed.",
+                severity="critical",
+            )
+            Events.browser_enabled.clear()
+            return False
+    finally:
+        await qr_run.close()
 
-                    # Extract auth data
-                    token        = result.get("userToken", "")
-                    secure_token = None
-                    for cookie in session.cookie_jar:
-                        if cookie.key == "secure-token":
-                            secure_token = cookie.value
-                    # Fallback to Token response header
-                    if not secure_token:
-                        secure_token = dict(resp.headers).get("Token", token)
-
-                    # Inject into Playwright context
-                    await context.add_cookies([
-                        {"name": "isLogin",      "value": "1",          "domain": ".bybit.com", "path": "/"},
-                        {"name": "secure-token", "value": secure_token, "domain": ".bybit.com", "path": "/"},
-                        {"name": "token",        "value": token,        "domain": ".bybit.com", "path": "/"},
-                    ])
-                    log("[QR] Cookies injected into Playwright context.")
-
-                    # Navigate to target page and confirm login before saving
-                    page = browser_ref.get("page")
-                    if page:
-                        await page.goto(BYBIT_P2P_URL, wait_until="domcontentloaded")
-                        await asyncio.sleep(4)
-                        if await is_logged_in(page):
-                            await save_cookies(context)
-                            await notify("✅ QR scan confirmed. Session restored — resuming keep-alive.")
-                            log("[QR] Session saved and confirmed on P2P page.")
-                        else:
-                            log("[QR] ⚠️ Cookies injected but login not confirmed on P2P page.")
-                    return True
+    log("[QR] ✅ Scan confirmed! Injecting cookies...")
+    await context.add_cookies(cookies)
+    page = browser_ref.get("page")
+    if page:
+        for _ in range(2):
+            await page.goto(BYBIT_P2P_URL, wait_until="domcontentloaded")
+            await asyncio.sleep(4)
+            if await is_logged_in(page):
+                await save_cookies(context)
+                link.set_logged_in(True)
+                await notify("✅ QR scan confirmed. Session restored — resuming keep-alive.")
+                log("[QR] Session saved and confirmed on P2P page.")
+                return True
+        log("[QR] ⚠️ Cookies injected but login not confirmed on P2P page.")
+        await notify("⚠️ QR scan confirmed, but the P2P page did not show a logged-in account.")
+    return True
 
 
 # ── MANUAL LOGIN (dead code — kept for reference) ─────────────────────────────
@@ -483,7 +490,7 @@ async def manual_login(page, context):
     Also bails out early if the user requests a browser close mid-wait, so
     a "Close Browser" tap doesn't get stuck behind a login poll loop.
     """
-    if IS_ON_VPS:
+    if HOST.name == "vps":
         if not State.expiry_alerted:
             msg = (
                 "🔴 Bybit session EXPIRED / not logged in.\n\n"
@@ -562,7 +569,11 @@ async def keepalive_loop(page, context):
     while True:
         interval = random.randint(MIN_INTERVAL, MAX_INTERVAL)
         log(f"[~] Next refresh in {interval // 60}m {interval % 60}s")
-        await asyncio.sleep(interval)
+        try:
+            await asyncio.wait_for(Events.recheck.wait(), interval)   # sleeps, but the Aggregator can wake it early
+        except asyncio.TimeoutError:
+            pass
+        Events.recheck.clear()
 
         if not State.browser_opened:
             log("[i] Browser closed remotely — continuing.")
@@ -579,6 +590,7 @@ async def keepalive_loop(page, context):
         if await is_logged_in(page):
             State.session_alive = True
             State.last_refresh  = datetime.now()
+            link.set_logged_in(True)
             log(f"[✓] Still ONLINE. Refresh #{State.refresh_count} successful.")
         else:
             log("[!] Session looks dead. Trying cookie reload...")
@@ -589,12 +601,15 @@ async def keepalive_loop(page, context):
             if await is_logged_in(page):
                 State.session_alive = True
                 State.last_refresh  = datetime.now()
+                link.set_logged_in(True)
                 log("[✓] Session recovered via cookie reload.")
             else:
                 State.session_alive = False
                 log("[!] Session DEAD. Starting QR re-login...")
-                await qr_login(context)
-                State.session_alive = True
+                if await qr_login(context):
+                    State.session_alive = True
+                else:
+                    return      # browser closing / nobody scanned: browser_manager takes it from here
 
 
 # ── BROWSER MANAGER (owns Playwright lifecycle + 12h internal recycle + remote close/open) ───
@@ -682,6 +697,7 @@ async def close_browser_stack(pause_intent: bool = True):
     browser_ref["page"]       = None
 
     State.browser_opened = False
+    link.set_logged_in(False)
     Events.browser_launched.clear()
     if pause_intent:
         State.running = False
@@ -736,6 +752,7 @@ async def browser_manager():
             await close_browser_stack(pause_intent=True)
             return
 
+        link.set_logged_in(True)
         if State.running:
             log("[+] Logged in. Starting keep-alive (restored 'running' state)...")
             State.session_task = asyncio.create_task(
@@ -912,43 +929,102 @@ async def cmd_status(message: Message):
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 async def start_telegram():
 
-    marker = Path(SCHEDULED_RESTART_MARKER)
+    marker = HOST.restart_marker
 
-    if marker.exists():
+    if marker is not None and marker.exists():
         marker.unlink()
         log("[i] Detected scheduled restart marker — quiet restart, no call.")
         await notify("🔄 Bybit Keep-Alive scheduled restart completed.")
     else:
         log("[i] Genuine startup (no scheduled-restart marker) — sending call.")
-        await notify("🚀 Bybit Keep-Alive process starting up on VPS...")
-        await alert_client.trigger_call(
-            source="bybit-keepalive",
-            error_signature="process_startup",
-            message=f"Bybit Keep-Alive process just started on the VPS. Updated now {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        )
+        await notify(f"🚀 Bybit Keep-Alive process starting up on {HOST.label}...")
+        if HOST.startup_call:
+            await alert_client.trigger_call(
+                source="bybit-keepalive",
+                error_signature="process_startup",
+                message=f"Bybit Keep-Alive process just started on the {HOST.label}. Updated now {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            )
 
     log("[*] Telegram bot started.")
     await dp.start_polling(bot)
 
 
-async def main():
+async def init_session_store() -> bool:
+    """Validate config and load the encrypted session from MongoDB into memory.
+    Returns False only for fatal misconfiguration; runtime DB/crypto problems fall
+    back to QR login (and the next successful login re-saves a fresh session)."""
+    try:
+        store.configure()
+    except SessionStoreConfigError as e:
+        log(f"[!] Session storage misconfigured: {e}")
+        await send_telegram_raw(f"❌ Keep-Alive cannot start: {e}")
+        return False
+
+    status = await store.load()
+    if status == "loaded":
+        log(f"[+] Session loaded from MongoDB into memory ({len(store.cookies)} cookies).")
+    elif status == "empty":
+        log("[i] No session in MongoDB yet — QR login will run.")
+    elif status == "unreadable":
+        log(f"[!] Stored session could not be decrypted ({store.last_error}) — wrong SESSION_ENC_KEY? QR login will run.")
+        await send_telegram_raw("⚠️ Stored Bybit session could not be decrypted (wrong SESSION_ENC_KEY?). Falling back to QR login.")
+    else:  # db_error
+        log(f"[!] MongoDB unreachable at startup ({store.last_error}) — QR login will run; saves will retry on next login.")
+        await send_telegram_raw(f"⚠️ MongoDB unreachable at startup:\n{store.last_error}\nFalling back to QR login.")
+    return True
+
+
+async def shutdown_for_restart():
+    """Tidy stop used by the auto-updater right before it relaunches the process."""
+    log("[~] Auto-update: shutting down for restart...")
+    try:
+        await dp.stop_polling()
+    except Exception:
+        pass
+    await close_browser_stack(pause_intent=False)   # keep the user's pause/resume intent for the next run
+    await link.close()
+    await alert_client.close()
+    await store.close()
+    try:
+        await bot.session.close()
+    except Exception:
+        pass
+
+
+async def main(host: HostProfile | None = None):
+    global HOST
+    if host is not None:
+        HOST = host
     log("=" * 55)
     log("  Bybit P2P Keep-Alive")
-    log(f"  Mode: {'VPS' if IS_ON_VPS else 'LOCAL'}")
+    log(f"  Host: {HOST.label}")
     log("=" * 55)
 
     apply_persisted_intent()
 
+    if not await init_session_store():
+        return
+
+    tasks = [
+        run_safe("TelegramBot", start_telegram),
+        run_safe("BrowserManager", browser_manager),
+    ]
+    if link.enabled:
+        tasks.append(run_safe("AggregatorLink", link.run))
+    if HOST.auto_update:
+        from auto_update import AutoUpdater
+        updater = AutoUpdater(shutdown_hook=shutdown_for_restart, failed=lambda: State.task_failed)
+        tasks.append(run_safe("AutoUpdater", updater.run))
+
     try:
-        await asyncio.gather(
-            run_safe("TelegramBot", start_telegram),
-            run_safe("BrowserManager", browser_manager),
-        )
+        await asyncio.gather(*tasks)
     finally:
         log("[+] Shutting down. Closing browser...")
+        await link.close()
         await close_browser_stack(pause_intent=True)
         await alert_client.close()
+        await store.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit("Run run_vps.py (VPS) or run_local.py (Windows) instead of bot.py.")
