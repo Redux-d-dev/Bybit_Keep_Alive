@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 
 load_dotenv(HERE / ".env")
 
+
 import auto_update
 from startup_manager import ensure_startup_registered
 
