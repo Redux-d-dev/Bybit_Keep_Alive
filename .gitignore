@@ -8,5 +8,5 @@ ssh-key-2026-05-24 (1).key
 connect_login.py
 .mcpignore
 bybit_bot_state.json
-local_run.log
-To Remote
+local_run.log*
+vps_run.log*

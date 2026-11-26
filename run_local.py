@@ -19,9 +19,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 os.chdir(HERE)
 
-if sys.stdout is None or sys.stderr is None:      # pythonw: no console
-    _log_file = open(HERE / "local_run.log", "a", buffering=1, encoding="utf-8")
-    sys.stdout = sys.stderr = _log_file
+try:                                    # FIRST thing: every print / log / traceback also goes to local_run.log
+    import logsetup
+    logsetup.install(HERE / "local_run.log")
+except Exception:                       # never let the log setup stop the bot: fall back to the old behaviour
+    if sys.stdout is None or sys.stderr is None:      # pythonw: no console
+        _log_file = open(HERE / "local_run.log", "a", buffering=1, encoding="utf-8")
+        sys.stdout = sys.stderr = _log_file
 
 from dotenv import load_dotenv
 

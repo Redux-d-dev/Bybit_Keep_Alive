@@ -225,6 +225,7 @@ def _pip() -> bool:
 def _relaunch():
     """Start a fresh run_local.py (detached) — the caller exits right after."""
     exe = Path(sys.executable)
+    std: dict = {}
     interactive = bool(getattr(sys.stdout, "isatty", lambda: False)())
     if interactive:      # was started from a terminal: give the new run its own console window
         py = exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe
@@ -233,13 +234,22 @@ def _relaunch():
         pyw = exe.with_name("pythonw.exe")
         py = pyw if pyw.exists() else exe
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        # The new process must get a VALID stdout/stderr. Without one it inherits a broken pipe (run_local.py only
-        # redirects when stdout is None), and every flushed print then fails with [Errno 22] Invalid argument.
+        # The new process must get a VALID stdout/stderr, or every flushed print fails with [Errno 22].
+        # With logsetup active the child re-installs its own file logging, so NUL is enough and, unlike an inherited
+        # handle on local_run.log, it does not block log rotation on Windows. Fallback: the log file itself.
         try:
-            log_handle = open(ROOT / "local_run.log", "a", buffering=1, encoding="utf-8")
-            std = {"stdout": log_handle, "stderr": subprocess.STDOUT}
-        except OSError:
-            std = {}
+            import logsetup
+            logsetup_on = logsetup._installed is not None
+        except Exception:
+            logsetup_on = False
+        if logsetup_on:
+            std = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        else:
+            try:
+                log_handle = open(ROOT / "local_run.log", "a", buffering=1, encoding="utf-8")
+                std = {"stdout": log_handle, "stderr": subprocess.STDOUT}
+            except OSError:
+                std = {}
     subprocess.Popen(
         [str(py), str(ROOT / "run_local.py"), "--relaunch"], cwd=str(ROOT), creationflags=flags,
         close_fds=True, stdin=subprocess.DEVNULL, **std,

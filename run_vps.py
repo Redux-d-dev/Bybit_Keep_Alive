@@ -13,6 +13,12 @@ systemd ExecStart should point at this file:
 import asyncio
 from pathlib import Path
 
+try:                                    # FIRST thing: every print / log / traceback also goes to vps_run.log
+    import logsetup
+    logsetup.install(Path(__file__).resolve().parent / "vps_run.log", mirror="stream")   # journald keeps its copy
+except Exception:                       # never let the log setup stop the bot
+    pass
+
 import bot
 
 VPS = bot.HostProfile(
