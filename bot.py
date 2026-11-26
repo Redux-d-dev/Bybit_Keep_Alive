@@ -1,5 +1,6 @@
 import asyncio
 import random
+import time
 import os
 import io
 import json
@@ -49,6 +50,14 @@ MAX_INTERVAL  = 40 * 60   # 40 minutes
 BROWSER_RECYCLE_SECONDS = 12 * 60 * 60   # internal recycle: close & relaunch browser stack every 12h
 RUN_SAFE_MAX_RETRIES    = 3              # how many times run_safe restarts a crashed task
 BROWSER_ENABLED_CHECK_INTERVAL = 30      # how often the recycle-sleep wakes to check for a close request
+RUN_SAFE_HEALTHY_SECONDS = 10 * 60       # a task that ran this long before crashing starts its crash count again from zero
+RUN_SAFE_BACKOFF_MAX     = 120           # cap (seconds) of the growing pause between crash restarts
+
+# Network awareness: the host can lose its connection at any time (see the NETWORK AWARENESS helpers)
+NET_PROBE_URLS          = ("https://api.telegram.org", "https://www.bybit.com", "https://www.cloudflare.com", "https://www.google.com/generate_204")
+NET_PROBE_TIMEOUT       = 5     # seconds per probe round (all probes run in parallel)
+NET_WAIT_MAX_BACKOFF    = 60    # while the network is down, probe every 5s growing to this cap (seconds)
+NET_OUTAGE_NOTIFY_AFTER = 120   # tell Telegram about an outage only once it lasted at least this long (seconds)
 
 BOT_TOKEN     = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID       = int(os.getenv("TELEGRAM_CHAT_ID"))
@@ -270,6 +279,95 @@ async def _on_link_rejected():
 link.configure(get_context=lambda: browser_ref.get("context"), log=log, on_rejected=_on_link_rejected)
 
 
+# ── NETWORK AWARENESS ─────────────────────────────────────────────────────────
+# The host can lose its connection at any time. Every network-dependent step goes through these helpers, so an outage
+# is waited out quietly (no crash count, no false "session dead", no QR code, no phone call) and work resumes by itself.
+async def network_up() -> bool:
+    """True if any probe URL answers with an HTTP response (any status). Probes run in parallel: worst case ~NET_PROBE_TIMEOUT s."""
+    async def _probe(session: aiohttp.ClientSession, url: str) -> bool:
+        try:
+            async with session.head(url, allow_redirects=False):
+                return True
+        except Exception:
+            return False
+
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=NET_PROBE_TIMEOUT)) as session:
+            return any(await asyncio.gather(*(_probe(session, url) for url in NET_PROBE_URLS)))
+    except Exception:
+        return False
+
+
+async def wait_for_network(watch_browser: bool = True) -> bool:
+    """Returns True as soon as the network answers (at once if it already does). Returns False only when watch_browser is
+    on and a browser-close request arrives while waiting - the caller then stands down."""
+    if await network_up():
+        return True
+    down_since = time.monotonic()
+    log("[net] Network is DOWN - waiting for it to return (no restarts, no alerts meanwhile).")
+    delay = 5
+    while True:
+        if watch_browser and not Events.browser_enabled.is_set():
+            log("[net] Browser close requested while waiting for the network - standing down.")
+            return False
+        await asyncio.sleep(delay)
+        if await network_up():
+            break
+        delay = min(delay * 2, NET_WAIT_MAX_BACKOFF)
+    down_for = int(time.monotonic() - down_since)
+    log(f"[net] Network is back after {down_for}s.")
+    if down_for >= NET_OUTAGE_NOTIFY_AFTER:
+        await notify(f"🌐 Connection was down for {down_for // 60}m {down_for % 60}s and is back. Resuming normally.")
+    return True
+
+
+async def safe_goto(page, url: str) -> bool:
+    """page.goto that survives network loss. True = page loaded. False = a browser-close request arrived while waiting.
+    A failure while the network is up is retried once after a short pause (a connection that just came back often fails
+    its first request), then re-raised so run_safe treats it as a real crash."""
+    quick_retries = 0
+    while True:
+        try:
+            await page.goto(url, wait_until="domcontentloaded")
+            return True
+        except Exception as e:
+            if await network_up():
+                if quick_retries >= 1:
+                    raise
+                quick_retries += 1
+                log(f"[net] Navigation failed ({type(e).__name__}) but the network is up - retrying once.")
+                await asyncio.sleep(3)
+                continue
+            log(f"[net] Navigation failed ({type(e).__name__}) and the network is down.")
+            if not await wait_for_network():
+                return False
+            quick_retries = 0
+
+
+async def check_login_resilient(page) -> bool | None:
+    """is_logged_in(), but a connection problem is never reported as a logged-out session.
+    True = logged in. False = logged out (network up and two looks agree). None = a browser-close request arrived
+    while waiting for the network."""
+    looked_again = False
+    while True:
+        if await is_logged_in(page):
+            return True
+        if await network_up():
+            if looked_again:
+                return False
+            looked_again = True
+            log("[~] Login check failed - looking once more before judging (a slow page load looks like a logged-out one).")
+            await asyncio.sleep(15)
+        else:
+            log("[net] Login check failed while the network is down - waiting for it, then checking again.")
+            if not await wait_for_network():
+                return None
+            looked_again = False
+        if not await safe_goto(page, BYBIT_P2P_URL):
+            return None
+        await asyncio.sleep(4)
+
+
 # ── RUN SAFE ──────────────────────────────────────────────────────────────────
 async def run_safe(name: str, coro_func, *args, max_retries: int = RUN_SAFE_MAX_RETRIES):
     """
@@ -280,6 +378,7 @@ async def run_safe(name: str, coro_func, *args, max_retries: int = RUN_SAFE_MAX_
     """
     attempt = 0
     while attempt < max_retries:
+        started = time.monotonic()
         try:
             await coro_func(*args)
             # Normal return (not expected for infinite loops, but handle it
@@ -289,6 +388,14 @@ async def run_safe(name: str, coro_func, *args, max_retries: int = RUN_SAFE_MAX_
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            if not await network_up():
+                # Lost connection, not a code crash: wait it out, restart, and do not count it against the retries.
+                log(f"[net] {name} stopped ({type(e).__name__}: {e}) while the network is down - waiting, then restarting (not counted).")
+                await wait_for_network(watch_browser=False)
+                await asyncio.sleep(2)
+                continue
+            if time.monotonic() - started >= RUN_SAFE_HEALTHY_SECONDS:
+                attempt = 0     # it ran healthy for a good while: a new incident, not a crash loop
             attempt += 1
             log(f"[!] {name} crashed (attempt {attempt}/{max_retries}): {e}")
             await notify(f"⚠️ {name} crashed (attempt {attempt}/{max_retries}):\n{e}")
@@ -309,7 +416,7 @@ async def run_safe(name: str, coro_func, *args, max_retries: int = RUN_SAFE_MAX_
                     severity="critical",
                 )
                 return
-            await asyncio.sleep(10)
+            await asyncio.sleep(min(10 * 2 ** (attempt - 1), RUN_SAFE_BACKOFF_MAX))
 
 
 # ── SESSION ───────────────────────────────────────────────────────────────────
@@ -582,12 +689,18 @@ async def keepalive_loop(page, context):
         State.refresh_count += 1
         log(f"[*] Refreshing page (#{State.refresh_count})...")
 
-        await page.goto(FALLBACK_URL, wait_until="domcontentloaded")
+        if not await safe_goto(page, FALLBACK_URL):
+            continue                       # browser close requested while waiting for the network
         await asyncio.sleep(2)
-        await page.goto(BYBIT_P2P_URL, wait_until="domcontentloaded")
+        if not await safe_goto(page, BYBIT_P2P_URL):
+            continue
         await asyncio.sleep(3)
 
-        if await is_logged_in(page):
+        login_state = await check_login_resilient(page)   # a dropped connection is never judged as a dead session
+        if login_state is None:
+            continue                       # browser close requested while waiting for the network
+
+        if login_state:
             State.session_alive = True
             State.last_refresh  = datetime.now()
             link.set_logged_in(True)
@@ -595,7 +708,8 @@ async def keepalive_loop(page, context):
         else:
             log("[!] Session looks dead. Trying cookie reload...")
             await load_cookies(context)
-            await page.goto(BYBIT_P2P_URL, wait_until="domcontentloaded")
+            if not await safe_goto(page, BYBIT_P2P_URL):
+                continue
             await asyncio.sleep(5)
 
             if await is_logged_in(page):
@@ -604,6 +718,11 @@ async def keepalive_loop(page, context):
                 link.set_logged_in(True)
                 log("[✓] Session recovered via cookie reload.")
             else:
+                if not await network_up():
+                    log("[net] Network dropped during the recovery attempt - not a dead session, waiting for the network.")
+                    await wait_for_network()
+                    Events.recheck.set()   # look at the session again right away once the network is back
+                    continue
                 State.session_alive = False
                 log("[!] Session DEAD. Starting QR re-login...")
                 if await qr_login(context):
@@ -731,6 +850,10 @@ async def browser_manager():
     while True:
         await Events.browser_enabled.wait()
 
+        # After a reboot or power cut the bot often starts before the network is up (also covers a recycle during an outage).
+        if not await wait_for_network():
+            continue                       # browser close requested while waiting
+
         playwright, browser, context, page = await launch_browser_stack()
 
         # State.browser_opened is already True — set inside launch_browser_stack().
@@ -739,10 +862,18 @@ async def browser_manager():
 
         has_cookies = await load_cookies(context)
         if has_cookies:
-            await page.goto(BYBIT_P2P_URL, wait_until="domcontentloaded")
+            if not await safe_goto(page, BYBIT_P2P_URL):
+                log("[i] Browser close requested while waiting for the network - tearing down.")
+                await close_browser_stack(pause_intent=True)
+                continue
             await asyncio.sleep(4)
 
-        if not await is_logged_in(page):
+        login_state = await check_login_resilient(page) if has_cookies else False
+        if login_state is None:
+            log("[i] Browser close requested while waiting for the network - tearing down.")
+            await close_browser_stack(pause_intent=True)
+            continue
+        if not login_state:
             success = await qr_login(context)
             if not success:
                 log("[i] Browser close requested during QR login — tearing down.")
@@ -755,7 +886,12 @@ async def browser_manager():
             await close_browser_stack(pause_intent=True)
             continue
 
-        if not await is_logged_in(page):
+        final_state = await check_login_resilient(page)
+        if final_state is None:
+            log("[i] Browser close requested while waiting for the network - tearing down.")
+            await close_browser_stack(pause_intent=True)
+            continue
+        if not final_state:
             log("[!] Could not log in. Exiting browser_manager.")
             await send_telegram_raw("❌ Keep-Alive failed to start. Could not log in.")
             await close_browser_stack(pause_intent=True)
@@ -970,6 +1106,15 @@ async def init_session_store() -> bool:
         return False
 
     status = await store.load()
+    for _ in range(3):
+        if status != "db_error":
+            break
+        # Typical right after a reboot or power cut: the network is not up yet. Wait for it and ask again before giving
+        # up on the saved session (falling back to QR would ask you to scan although a valid session is stored).
+        log("[net] Could not reach MongoDB at startup - waiting for the network and retrying...")
+        await wait_for_network(watch_browser=False)
+        await asyncio.sleep(5)
+        status = await store.load()
     if status == "loaded":
         log(f"[+] Session loaded from MongoDB into memory ({len(store.cookies)} cookies).")
     elif status == "empty":
@@ -1000,6 +1145,22 @@ async def shutdown_for_restart():
         pass
 
 
+async def browser_manager_guarded():
+    """browser_manager, but a crash first closes the half-open Chrome/Playwright so run_safe's restart never orphans one."""
+    try:
+        await browser_manager()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        if browser_ref.get("browser") or browser_ref.get("playwright"):
+            log("[!] BrowserManager crashed - closing the half-open browser before it restarts.")
+            try:
+                await close_browser_stack(pause_intent=False)    # keep the user's pause/resume intent
+            except Exception as e:
+                log(f"[!] Cleanup after BrowserManager crash failed: {e}")
+        raise
+
+
 async def main(host: HostProfile | None = None):
     global HOST
     if host is not None:
@@ -1016,7 +1177,7 @@ async def main(host: HostProfile | None = None):
 
     tasks = [
         run_safe("TelegramBot", start_telegram),
-        run_safe("BrowserManager", browser_manager),
+        run_safe("BrowserManager", browser_manager_guarded),
     ]
     if link.enabled:
         tasks.append(run_safe("AggregatorLink", link.run))
