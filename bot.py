@@ -195,7 +195,10 @@ def get_keyboard() -> ReplyKeyboardMarkup:
 
 def log(msg: str):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] {msg}")
+    try:
+        print(f"[{ts}] {msg}")
+    except (OSError, ValueError):
+        pass          # a broken or closed stdout must never crash the task that is logging
 
 
 # ── PERSISTED INTENT (survives restarts) ─────────────────────────────────────

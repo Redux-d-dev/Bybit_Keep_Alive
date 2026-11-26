@@ -209,6 +209,25 @@ async def t_guarded_manager_cleans_up():
     raise AssertionError("expected RuntimeError")
 
 
+async def t_logging_survives_broken_stdout():
+    import auto_update
+
+    class BrokenOut:
+        def write(self, s):
+            raise OSError(22, "Invalid argument")
+
+        def flush(self):
+            raise OSError(22, "Invalid argument")
+
+    real = sys.stdout
+    sys.stdout = BrokenOut()
+    try:
+        auto_update._log("x")
+        bot.log("x")
+    finally:
+        sys.stdout = real
+
+
 async def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("t_")]
     failed = 0

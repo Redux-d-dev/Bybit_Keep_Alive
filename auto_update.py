@@ -53,7 +53,10 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _log(msg: str):
-    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [update] {msg}", flush=True)
+    try:
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [update] {msg}", flush=True)
+    except (OSError, ValueError):
+        pass          # a broken or closed stdout must never take the updater down
 
 
 # ── .env flags (re-read each time, no restart needed) ────────────────────────
@@ -230,9 +233,16 @@ def _relaunch():
         pyw = exe.with_name("pythonw.exe")
         py = pyw if pyw.exists() else exe
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        # The new process must get a VALID stdout/stderr. Without one it inherits a broken pipe (run_local.py only
+        # redirects when stdout is None), and every flushed print then fails with [Errno 22] Invalid argument.
+        try:
+            log_handle = open(ROOT / "local_run.log", "a", buffering=1, encoding="utf-8")
+            std = {"stdout": log_handle, "stderr": subprocess.STDOUT}
+        except OSError:
+            std = {}
     subprocess.Popen(
         [str(py), str(ROOT / "run_local.py"), "--relaunch"], cwd=str(ROOT), creationflags=flags,
-        close_fds=True, stdin=subprocess.DEVNULL,
+        close_fds=True, stdin=subprocess.DEVNULL, **std,
     )
 
 
